@@ -2,39 +2,70 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import { randomUUID } from "crypto";
-import { buildSyntheticFixture } from "./fixture.js";
+import {
+  buildSyntheticFixture,
+  buildCodexDeliveryDelaysFixture,
+  buildFixture,
+} from "./fixture.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const DATA_PATH = join(__dirname, "..", "data", "workspace.json");
+const DATA_DIR = join(__dirname, "..", "data");
 
-function emptyWorkspace() {
-  const fixture = buildSyntheticFixture();
+export const MAX_ISSUES = 20;
+export const MAX_ENTITIES = 100;
+export const MAX_EVENTS = 100;
+export const MAX_RELATIONS = 200;
+export const MAX_PROPOSALS = 100;
+export const MAX_DRAFTS = 20;
+
+function safeUserKey(userId) {
+  return String(userId || "anon").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 80);
+}
+
+function dataPathFor(userId) {
+  return join(DATA_DIR, `workspace-${safeUserKey(userId)}.json`);
+}
+
+function emptyWorkspace(ownerUserId) {
+  const nvidia = buildSyntheticFixture();
+  const codex = buildCodexDeliveryDelaysFixture();
   return {
-    schemaVersion: 1,
-    activeIssueId: fixture.id,
-    issues: { [fixture.id]: fixture },
+    schemaVersion: 2,
+    ownerUserId,
+    // Default to Codex fictional example so the workbench feels filled from first open.
+    activeIssueId: codex.id,
+    issues: {
+      [codex.id]: codex,
+      [nvidia.id]: nvidia,
+    },
     llmCallCount: 0,
+    llmHourBucket: { hour: "", count: 0 },
     createdAt: new Date().toISOString(),
   };
 }
 
-export function loadWorkspace() {
+export function loadWorkspace(userId) {
+  const path = dataPathFor(userId);
   try {
-    if (existsSync(DATA_PATH)) {
-      const raw = JSON.parse(readFileSync(DATA_PATH, "utf8"));
-      if (raw?.schemaVersion === 1 && raw.issues) return raw;
+    if (existsSync(path)) {
+      const raw = JSON.parse(readFileSync(path, "utf8"));
+      if (raw?.issues && (raw.schemaVersion === 1 || raw.schemaVersion === 2)) {
+        raw.ownerUserId = userId;
+        raw.schemaVersion = 2;
+        return raw;
+      }
     }
   } catch {
     /* fall through */
   }
-  const ws = emptyWorkspace();
+  const ws = emptyWorkspace(userId);
   saveWorkspace(ws);
   return ws;
 }
 
 export function saveWorkspace(ws) {
-  mkdirSync(dirname(DATA_PATH), { recursive: true });
-  writeFileSync(DATA_PATH, JSON.stringify(ws, null, 2));
+  mkdirSync(DATA_DIR, { recursive: true });
+  writeFileSync(dataPathFor(ws.ownerUserId), JSON.stringify(ws, null, 2));
 }
 
 export function getIssue(ws, id) {
@@ -50,12 +81,18 @@ export function upsertIssue(ws, issue) {
 }
 
 export function createIssue(ws, { title, brief, seedNotes }) {
+  const count = Object.keys(ws.issues).length;
+  if (count >= MAX_ISSUES) {
+    const err = new Error(`Issue limit (${MAX_ISSUES}) reached`);
+    err.status = 400;
+    throw err;
+  }
   const now = new Date().toISOString();
   const issue = {
     id: `issue_${randomUUID().slice(0, 8)}`,
-    title: title || "Untitled issue",
-    brief: brief || "",
-    seedNotes: seedNotes || "",
+    title: String(title || "Untitled issue").slice(0, 200),
+    brief: String(brief || "").slice(0, 8000),
+    seedNotes: String(seedNotes || "").slice(0, 4000),
     createdAt: now,
     updatedAt: now,
     is_synthetic: false,
@@ -67,11 +104,13 @@ export function createIssue(ws, { title, brief, seedNotes }) {
     views: {},
     drafts: [],
     reviewPackages: [],
+    reading: null,
     history: [{ at: now, action: "intake", detail: "Issue created" }],
   };
   return upsertIssue(ws, issue);
 }
 
+/** Replace workspace with Nvidia teaching fixture only. */
 export function resetToFixture(ws) {
   const fixture = buildSyntheticFixture();
   ws.issues = { [fixture.id]: fixture };
@@ -80,7 +119,78 @@ export function resetToFixture(ws) {
   return fixture;
 }
 
+/**
+ * Load a named teaching fixture.
+ * @param {"nvidia_supply"|"codex_delivery_delays"|"codex"} key
+ * @param {"replace"|"alongside"} mode
+ */
+export function loadNamedFixture(ws, key = "codex_delivery_delays", mode = "alongside") {
+  const fixture = buildFixture(key);
+  if (mode === "replace") {
+    ws.issues = { [fixture.id]: fixture };
+  } else {
+    const count = Object.keys(ws.issues).length;
+    // Drop an older copy of the same fixture_key if present, to avoid duplicates.
+    for (const [id, issue] of Object.entries(ws.issues)) {
+      if (issue.fixture_key && issue.fixture_key === fixture.fixture_key) {
+        delete ws.issues[id];
+      }
+    }
+    if (Object.keys(ws.issues).length >= MAX_ISSUES) {
+      const err = new Error(`Issue limit (${MAX_ISSUES}) reached`);
+      err.status = 400;
+      throw err;
+    }
+    ws.issues[fixture.id] = fixture;
+  }
+  ws.activeIssueId = fixture.id;
+  saveWorkspace(ws);
+  return fixture;
+}
+
+/** Reset to both teaching fixtures (Codex active). */
+export function resetToBothFixtures(ws) {
+  const nvidia = buildSyntheticFixture();
+  const codex = buildCodexDeliveryDelaysFixture();
+  ws.issues = {
+    [codex.id]: codex,
+    [nvidia.id]: nvidia,
+  };
+  ws.activeIssueId = codex.id;
+  saveWorkspace(ws);
+  return { active: codex, issues: [codex, nvidia] };
+}
+
 export function touchHistory(issue, action, detail) {
   issue.history = issue.history || [];
-  issue.history.push({ at: new Date().toISOString(), action, detail });
+  issue.history.push({ at: new Date().toISOString(), action, detail: String(detail || "").slice(0, 500) });
+  if (issue.history.length > 200) issue.history = issue.history.slice(-200);
+}
+
+export function assertGraphCapacity(issue) {
+  if ((issue.entities || []).length > MAX_ENTITIES) {
+    const err = new Error(`Entity limit (${MAX_ENTITIES}) reached`);
+    err.status = 400;
+    throw err;
+  }
+  if ((issue.events || []).length > MAX_EVENTS) {
+    const err = new Error(`Event limit (${MAX_EVENTS}) reached`);
+    err.status = 400;
+    throw err;
+  }
+  if ((issue.relations || []).length > MAX_RELATIONS) {
+    const err = new Error(`Relation limit (${MAX_RELATIONS}) reached`);
+    err.status = 400;
+    throw err;
+  }
+  if ((issue.proposals || []).length > MAX_PROPOSALS) {
+    const err = new Error(`Proposal limit (${MAX_PROPOSALS}) reached`);
+    err.status = 400;
+    throw err;
+  }
+  if ((issue.drafts || []).length > MAX_DRAFTS) {
+    const err = new Error(`Draft limit (${MAX_DRAFTS}) reached`);
+    err.status = 400;
+    throw err;
+  }
 }
