@@ -1,0 +1,766 @@
+const state = {
+  meta: null,
+  workspace: null,
+  issue: null,
+  readingTab: "evidence",
+};
+
+const $ = (sel) => document.querySelector(sel);
+const $$ = (sel) => [...document.querySelectorAll(sel)];
+
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => {
+    el.hidden = true;
+  }, 4200);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function setLlmPill(mode) {
+  const pill = $("#llm-pill");
+  if (mode === "live") {
+    pill.textContent = "Live · OPENAI";
+    pill.className = "pill live";
+  } else {
+    pill.textContent = "SAMPLE / offline mode";
+    pill.className = "pill sample";
+  }
+}
+
+const SAFE_GRADES = new Set(["A", "B", "C", "P", "X"]);
+
+function gradeChip(g) {
+  const grade = SAFE_GRADES.has(g) ? g : "P";
+  return `<span class="grade ${grade}">${grade}</span>`;
+}
+
+function renderIssueList() {
+  const ul = $("#issue-list");
+  ul.innerHTML = "";
+  for (const item of state.workspace?.issues || []) {
+    const li = document.createElement("li");
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = item.id === state.issue?.id ? "active" : "";
+    btn.innerHTML = `${escapeHtml(item.title)}${
+      item.is_synthetic ? '<span class="flag">Synthetic / hypothetical</span>' : ""
+    }`;
+    btn.onclick = () => selectIssue(item.id);
+    li.append(btn);
+    ul.append(li);
+  }
+}
+
+function escapeHtml(s) {
+  return String(s || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderIssue() {
+  const issue = state.issue;
+  if (!issue) return;
+
+  $("#issue-title").textContent = issue.title;
+  $("#issue-brief").textContent = issue.brief;
+  const seedEl = $("#issue-seed-notes");
+  if (issue.seedNotes) {
+    seedEl.hidden = false;
+    seedEl.textContent = issue.seedNotes;
+  } else {
+    seedEl.hidden = true;
+    seedEl.textContent = "";
+  }
+
+  const readingFrame = issue.reading?.frame || {};
+  const afTitle = $("#active-frame-title");
+  const afQuestion = $("#active-frame-question");
+  const afNotes = $("#active-frame-notes");
+  const afFlag = $("#active-frame-flag");
+  if (afTitle) {
+    afTitle.textContent = readingFrame.title || issue.title || "—";
+    afQuestion.textContent = readingFrame.question || issue.brief || "—";
+    afNotes.textContent = readingFrame.notes || issue.seedNotes || "";
+    if (afFlag) {
+      afFlag.textContent =
+        issue.fixture_key === "codex_delivery_delays"
+          ? "Active · Codex shell HTML fictional example"
+          : issue.fixture_key === "codex_html_jensen"
+            ? "Active · from unique-perspective.html"
+            : issue.is_synthetic
+              ? "Active · synthetic seed"
+              : "Active case";
+    }
+  }
+  const flag = $("#issue-synth-flag");
+  if (issue.fixture_key === "codex_delivery_delays") {
+    flag.textContent = "CODEX SHELL HTML · fictional delivery-delays · evidence ≠ explanation";
+    flag.style.color = "var(--brass)";
+  } else if (issue.fixture_key === "codex_html_jensen") {
+    flag.textContent = "IMPORTED FROM unique-perspective.html · unverified ≠ finding";
+    flag.style.color = "var(--brass)";
+  } else if (issue.is_synthetic) {
+    flag.textContent = "SYNTHETIC / HYPOTHETICAL · teaching fixture";
+    flag.style.color = "var(--brass)";
+  } else {
+    flag.textContent = issue.graph_frozen ? "Graph frozen for composition" : "Live workspace";
+    flag.style.color = "";
+  }
+
+  $("#btn-freeze").textContent = issue.graph_frozen ? "Unfreeze graph" : "Freeze graph";
+
+  $("#count-entities").textContent = `(${issue.entities?.length || 0})`;
+  $("#count-events").textContent = `(${issue.events?.length || 0})`;
+  $("#count-relations").textContent = `(${issue.relations?.length || 0})`;
+
+  $("#entities").innerHTML = (issue.entities || [])
+    .map(
+      (n) => `<div class="node">
+      <div class="type">${escapeHtml(n.type)} · ${escapeHtml(n.id)}</div>
+      <div class="label">${escapeHtml(n.label)}</div>
+      <div class="meta">${escapeHtml(n.notes || "")}</div>
+    </div>`
+    )
+    .join("");
+
+  $("#events").innerHTML = (issue.events || [])
+    .map(
+      (n) => `<div class="node">
+      <div class="type">${escapeHtml(n.type)} · ${escapeHtml(n.id)}${n.date ? " · " + escapeHtml(n.date) : ""}</div>
+      <div class="label">${escapeHtml(n.label)}</div>
+      <div class="meta">${escapeHtml(n.notes || "")}</div>
+    </div>`
+    )
+    .join("");
+
+  $("#relations").innerHTML = (issue.relations || [])
+    .map(
+      (r) => `<div class="rel">
+      <div class="type">${gradeChip(r.grade)}${escapeHtml(r.type)} · ${escapeHtml(r.id)}</div>
+      <div class="label">${escapeHtml(r.from)} → ${escapeHtml(r.to)}</div>
+      <div class="meta">${escapeHtml(r.evidence || "")}${
+        r.humanUpgradedBy
+          ? ` · upgraded by ${escapeHtml(r.humanUpgradedBy)} from ${escapeHtml(r.previousType)}`
+          : ""
+      }</div>
+    </div>`
+    )
+    .join("");
+
+  renderReading(issue);
+  renderStages(issue);
+  renderViews(issue.views || {});
+  renderProposals(issue.proposals || []);
+  renderDrafts(issue.drafts || []);
+  renderPackages(issue.reviewPackages || []);
+  renderIssueList();
+}
+
+function renderStages(issue) {
+  const stages = issue.reading?.stages || {
+    lead: "What else could explain the same observations?",
+    think: "03 / Keep the inquiry moving (server intelligence)",
+    steps: [
+      { n: 1, title: "Collect", detail: "Record claims with exact passages and sources." },
+      { n: 2, title: "Compare", detail: "Develop several explanations and link their evidence." },
+      { n: 3, title: "Challenge", detail: "Ask what would distinguish them or change your assessment." },
+    ],
+  };
+  const note = $("#stage-think-note");
+  const lead = $("#stage-lead");
+  if (note) note.textContent = stages.think || note.textContent;
+  if (lead) lead.textContent = stages.lead || "What else could explain the same observations?";
+  const host = $("#stage-steps");
+  if (!host) return;
+  host.innerHTML = (stages.steps || [])
+    .map(
+      (s) => `<div class="stage-step"><b>${escapeHtml(String(s.n))}. ${escapeHtml(s.title)}</b>${escapeHtml(s.detail || "")}</div>`
+    )
+    .join("");
+}
+
+/** Derive Codex-style Evidence / Perspectives / Questions from mapped issue records. */
+function buildReading(issue) {
+  if (issue.reading) return issue.reading;
+
+  const evidence = (issue.entities || [])
+    .filter((e) => e.type === "Claim" && e.reading_role !== "perspective")
+    .map((e, i) => ({
+      tag: e.evidence_tag || `E${String(i + 1).padStart(2, "0")}`,
+      claim: e.label,
+      passage: e.passage || "",
+      source: e.source || "",
+      status: e.status || (e.is_synthetic ? "Unverified" : "—"),
+      notes: e.notes || "",
+    }));
+
+  const perspectives = (issue.entities || [])
+    .filter((e) => e.reading_role === "perspective" || (e.type === "Claim" && /proposed explanation/i.test(e.label || "")))
+    .map((e, i) => ({
+      tag: e.perspective_tag || `P${String(i + 1).padStart(2, "0")}`,
+      title: e.label,
+      lens: e.lens || "Other",
+      mechanism: e.mechanism || e.notes || "",
+      assumptions: e.assumptions || "",
+      against: e.against || "",
+      change: e.change || "",
+      evidenceTags: e.evidenceTags || [],
+    }));
+
+  const questions = [];
+  const cf = issue.views?.Counterfactual;
+  const aud = issue.views?.Audience;
+  for (const q of cf?.questions || []) {
+    questions.push({
+      tag: `Q${String(questions.length + 1).padStart(2, "0")}`,
+      question: q,
+      why: (cf.gaps || [])[0] || "",
+      next: "",
+      priority: "Medium",
+      status: "Open",
+      frames: ["Counterfactual"],
+    });
+  }
+  for (const q of aud?.questions || []) {
+    questions.push({
+      tag: `Q${String(questions.length + 1).padStart(2, "0")}`,
+      question: q,
+      why: (aud.gaps || [])[0] || "",
+      next: "",
+      priority: "Medium",
+      status: "Open",
+      frames: ["Audience"],
+    });
+  }
+
+  return {
+    frame: {
+      title: issue.title,
+      question: issue.brief,
+      notes: issue.seedNotes || "",
+      helper: "Keep what a source says separate from your proposed explanation.",
+    },
+    evidence,
+    perspectives,
+    questions,
+  };
+}
+
+function renderReading(issue) {
+  const reading = buildReading(issue);
+  const frame = reading.frame || {};
+  const frameEl = $("#case-frame");
+  if (frame.title || frame.question || frame.notes) {
+    frameEl.hidden = false;
+    $("#frame-title").textContent = frame.title || issue.title || "";
+    $("#frame-question").textContent = frame.question || issue.brief || "";
+    $("#frame-notes").textContent = frame.notes || issue.seedNotes || "";
+    $("#frame-helper").textContent =
+      frame.helper || "Keep what a source says separate from your proposed explanation.";
+  } else {
+    frameEl.hidden = true;
+  }
+
+  const tab = state.readingTab;
+  const titles = {
+    evidence: "Evidence ledger",
+    perspectives: "Competing perspectives",
+    questions: "Open questions",
+  };
+  $("#reading-title").textContent = titles[tab] || "Evidence ledger";
+  const counts = $("#reading-counts");
+  if (counts) {
+    counts.textContent = `E ${(reading.evidence || []).length} · P ${(reading.perspectives || []).length} · Q ${(reading.questions || []).length}`;
+  }
+  $$("#reading-tabs [data-reading-tab]").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.readingTab === tab ? "true" : "false");
+  });
+
+  const host = $("#reading-records");
+  const rows = reading[tab] || [];
+  if (!rows.length) {
+    const emptyCopy =
+      tab === "evidence"
+        ? ["Begin with one observation.", "Add a claim, its source, and what is still uncertain."]
+        : tab === "perspectives"
+          ? ["Keep more than one explanation alive.", "State a mechanism, expose its assumptions, and link the evidence."]
+          : ["Ask a question that could change your mind.", "Focus on the missing evidence that would distinguish explanations."];
+    host.innerHTML = `<div class="reading-empty"><h4>${escapeHtml(emptyCopy[0])}</h4><p>${escapeHtml(emptyCopy[1])}</p></div>`;
+    return;
+  }
+
+  if (tab === "evidence") {
+    host.innerHTML = rows
+      .map(
+        (r) => `<article class="reading-record">
+        <span class="tag">${escapeHtml(r.tag)}</span>
+        <span class="tag soft">${escapeHtml(r.status || "Unverified")}</span>
+        <h4>${escapeHtml(r.claim)}</h4>
+        <dl>
+          ${r.passage ? `<dt>Exact passage</dt><dd>${escapeHtml(r.passage)}</dd>` : "<dt>Exact passage</dt><dd class=\"muted\">(blank in source)</dd>"}
+          ${r.source ? `<dt>Source</dt><dd>${escapeHtml(r.source)}</dd>` : "<dt>Source</dt><dd class=\"muted\">(blank in source)</dd>"}
+          <dt>Source URL / file</dt><dd>${r.url ? escapeHtml(r.url) : '<span class="muted">(blank in source)</span>'}</dd>
+          <dt>Event date</dt><dd>${r.eventDate ? escapeHtml(r.eventDate) : '<span class="muted">(unknown)</span>'}</dd>
+          <dt>Publication / disclosure</dt><dd>${r.publicationDate ? escapeHtml(r.publicationDate) : '<span class="muted">(unknown)</span>'}</dd>
+          ${r.notes ? `<dt>Qualifications / corrections</dt><dd>${escapeHtml(r.notes)}</dd>` : ""}
+          ${r.claimId ? `<dt>Mapped claim</dt><dd><code>${escapeHtml(r.claimId)}</code></dd>` : ""}
+          ${r.eventId ? `<dt>Announcement event</dt><dd><code>${escapeHtml(r.eventId)}</code></dd>` : ""}
+        </dl>
+      </article>`
+      )
+      .join("");
+    return;
+  }
+
+  if (tab === "perspectives") {
+    host.innerHTML = rows
+      .map(
+        (r) => `<article class="reading-record">
+        <span class="tag">${escapeHtml(r.tag)}</span>
+        <span class="tag soft">${escapeHtml(r.lens || "Other")}</span>
+        <h4>${escapeHtml(r.title)}</h4>
+        <dl>
+          ${r.mechanism ? `<dt>Proposed mechanism</dt><dd>${escapeHtml(r.mechanism)}</dd>` : ""}
+          ${r.assumptions ? `<dt>Assumptions</dt><dd>${escapeHtml(r.assumptions)}</dd>` : ""}
+          ${r.against ? `<dt>Contradictions / alternatives</dt><dd>${escapeHtml(r.against)}</dd>` : ""}
+          ${r.change ? `<dt>What would change the assessment</dt><dd>${escapeHtml(r.change)}</dd>` : ""}
+          ${(r.evidenceTags || []).length ? `<dt>Relevant evidence</dt><dd>${escapeHtml(r.evidenceTags.join(", "))} · linking does not imply support</dd>` : ""}
+          ${r.claimId ? `<dt>Mapped explanation claim</dt><dd><code>${escapeHtml(r.claimId)}</code></dd>` : ""}
+        </dl>
+      </article>`
+      )
+      .join("");
+    return;
+  }
+
+  host.innerHTML = rows
+    .map(
+      (r) => `<article class="reading-record">
+      <span class="tag">${escapeHtml(r.tag)}</span>
+      <span class="tag soft">${escapeHtml(r.status || "Open")}</span>
+      <h4>${escapeHtml(r.question)}</h4>
+      <dl>
+        ${r.why ? `<dt>Which explanations would the answer distinguish?</dt><dd>${escapeHtml(r.why)}</dd>` : ""}
+        ${r.next ? `<dt>Where could we obtain an answer?</dt><dd>${escapeHtml(r.next)}</dd>` : ""}
+        ${r.priority ? `<dt>Research priority</dt><dd>${escapeHtml(r.priority)}</dd>` : ""}
+        <dt>Answer / findings</dt><dd>${r.answer ? escapeHtml(r.answer) : '<span class="muted">(open — not yet answered)</span>'}</dd>
+        ${(r.frames || []).length ? `<dt>UPD view frames</dt><dd>${escapeHtml(r.frames.join(", "))}</dd>` : ""}
+      </dl>
+    </article>`
+    )
+    .join("");
+}
+
+function renderViews(views) {
+  const frames = state.meta?.viewFrames || Object.keys(views);
+  const host = $("#views");
+  if (!frames.length || !Object.keys(views).length) {
+    host.innerHTML =
+      '<p class="muted">Run multi-view to generate parallel Socratic frames over the current graph.</p>';
+    return;
+  }
+  host.innerHTML = frames
+    .map((frame) => {
+      const v = views[frame] || { questions: [], gaps: [], expansions: [] };
+      return `<div class="view-frame">
+        <h4>${escapeHtml(frame)}</h4>
+        <div class="gap-label">Questions</div>
+        <ul>${(v.questions || []).map((q) => `<li>${escapeHtml(q)}</li>`).join("") || "<li>—</li>"}</ul>
+        <div class="gap-label">Gaps</div>
+        <ul>${(v.gaps || []).map((q) => `<li>${escapeHtml(q)}</li>`).join("") || "<li>—</li>"}</ul>
+      </div>`;
+    })
+    .join("");
+}
+
+function renderProposals(proposals) {
+  const host = $("#proposals");
+  const open = proposals.filter((p) => p.status === "proposed");
+  if (!open.length) {
+    host.innerHTML = "";
+    return;
+  }
+  host.innerHTML =
+    `<h4 style="font-family:var(--font-display);margin:0 0 .5rem">Open proposals (grade P)</h4>` +
+    open
+      .map(
+        (p) => `<div class="proposal">
+        <div>
+          <strong>${gradeChip("P")}${escapeHtml(p.kind)} · ${escapeHtml(p.type || "")}</strong>
+          <p>${escapeHtml(p.rationale || p.label || "")}</p>
+        </div>
+        <button type="button" class="btn tiny" data-accept="${escapeHtml(p.id)}">Accept into graph</button>
+      </div>`
+      )
+      .join("");
+  host.querySelectorAll("[data-accept]").forEach((btn) => {
+    btn.onclick = () => acceptProposal(btn.getAttribute("data-accept"));
+  });
+}
+
+function renderDrafts(drafts) {
+  const host = $("#drafts");
+  if (!drafts.length) {
+    host.innerHTML = '<p class="muted" style="margin-top:1rem">No drafts yet.</p>';
+    return;
+  }
+  host.innerHTML = drafts
+    .slice()
+    .reverse()
+    .map((d) => {
+      const paras = (d.paragraphs || [])
+        .map(
+          (p) => `<div class="draft-para">
+          <div>${escapeHtml(p.text)}</div>
+          <div class="cites">Citations: ${(p.citations || []).map(escapeHtml).join(", ") || "—"}
+          · grades ${(p.grades || []).map((g) => gradeChip(g)).join(" ")}</div>
+        </div>`
+        )
+        .join("");
+      return `<div class="draft">
+        <h4>${escapeHtml(d.title)}</h4>
+        <div class="flags">${escapeHtml(d.label || d.mode || "")} · ${(d.stopFlags || [])
+        .map(escapeHtml)
+        .join(" · ")}</div>
+        ${paras}
+      </div>`;
+    })
+    .join("");
+}
+
+function renderPackages(pkgs) {
+  const sel = $("#pkg-select");
+  sel.innerHTML = "";
+  for (const p of pkgs) {
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = `${p.id} · ${p.status} · ${p.hash || ""}`;
+    sel.append(opt);
+  }
+  if (!pkgs.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No package — build one after compose";
+    sel.append(opt);
+  }
+}
+
+function fillMetaSelects() {
+  const meta = state.meta;
+  const nodeType = $("#node-type");
+  const relType = $("#rel-type");
+  const grade = $("#rel-grade");
+  const finding = $("#finding-type");
+
+  const refill = (el, items) => {
+    el.innerHTML = "";
+    for (const t of items) {
+      const o = document.createElement("option");
+      o.value = t;
+      o.textContent = t;
+      el.append(o);
+    }
+  };
+
+  const syncNodeTypes = () => {
+    const kind = $("#add-node-form [name=kind]").value;
+    refill(nodeType, kind === "event" ? meta.eventTypes : meta.entityTypes);
+  };
+  $("#add-node-form [name=kind]").onchange = syncNodeTypes;
+  syncNodeTypes();
+  refill(relType, meta.relationTypes);
+  refill(grade, meta.evidenceGrades);
+  finding.innerHTML = '<option value="">— none —</option>';
+  for (const t of meta.findingTypes) {
+    const o = document.createElement("option");
+    o.value = t;
+    o.textContent = t;
+    finding.append(o);
+  }
+}
+
+async function refreshWorkspace() {
+  state.workspace = await api("/api/workspace");
+  setLlmPill(state.workspace.llmMode);
+}
+
+async function loadIssue(id) {
+  const data = await api(`/api/issue/${id || ""}`);
+  state.issue = data.issue;
+  if (data.trustBanner) $("#trust-banner").textContent = data.trustBanner;
+  setLlmPill(data.llmMode);
+  $("#mode-strip").innerHTML = `<strong>${escapeHtml(
+    data.llmMode === "live" ? "Live model" : "SAMPLE / offline"
+  )}</strong> — intelligence runs server-side. Bind <code>OPENAI_API_KEY</code> for live calls; otherwise a labeled deterministic mock is used.`;
+  renderIssue();
+}
+
+async function selectIssue(id) {
+  await api(`/api/issue/${id}/select`, { method: "POST", body: "{}" });
+  await refreshWorkspace();
+  await loadIssue(id);
+}
+
+async function acceptProposal(propId) {
+  try {
+    const data = await api(`/api/issue/${state.issue.id}/proposals/${propId}/accept`, {
+      method: "POST",
+      body: "{}",
+    });
+    state.issue = data.issue;
+    renderIssue();
+    toast("Proposal accepted into graph (still evidence-graded).");
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function boot() {
+  state.meta = await api("/api/meta");
+  $("#trust-banner").textContent = state.meta.trustBanner;
+  const viewer = state.meta.viewer;
+  const reviewerEl = $("#reviewer-label");
+  if (reviewerEl && viewer) {
+    reviewerEl.textContent = `Reviewer: ${viewer.name || viewer.userId} (signed-in; cannot be spoofed)`;
+  }
+  fillMetaSelects();
+  await refreshWorkspace();
+  // Ensure unique-perspective.html Jensen case is present (server also migrates on load).
+  const hasJensen = (state.workspace.issues || []).some((i) =>
+    /Jensen Huang|GPU ecosystem/i.test(i.title || "")
+  );
+  if (!hasJensen) {
+    try {
+      await api("/api/fixture/codex", { method: "POST", body: JSON.stringify({ mode: "alongside" }) });
+      await refreshWorkspace();
+    } catch {
+      /* keep going */
+    }
+  }
+  await loadIssue(state.workspace.activeIssueId);
+  const reading = $("#panel-reading");
+  if (reading) reading.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function loadFixture(path, successMsg, body = { mode: "alongside" }) {
+  try {
+    const data = await api(path, { method: "POST", body: JSON.stringify(body) });
+    if (data.trustBanner) $("#trust-banner").textContent = data.trustBanner;
+    await refreshWorkspace();
+    state.issue = data.issue;
+    state.readingTab = "evidence";
+    renderIssue();
+    toast(successMsg);
+    $("#workbench").scrollIntoView({ behavior: "smooth" });
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+$("#btn-load-fixture").onclick = () =>
+  loadFixture("/api/fixture/nvidia", "Synthetic Nvidia–supply teaching fixture loaded.");
+
+$("#btn-load-codex").onclick = () =>
+  loadFixture("/api/fixture/codex", "unique-perspective.html Jensen/Nvidia case loaded.");
+
+$("#btn-load-delays").onclick = () =>
+  loadFixture("/api/fixture/delivery-delays", "Fictional delivery-delays example loaded.");
+
+$("#btn-rail-codex").onclick = () =>
+  loadFixture("/api/fixture/codex", "unique-perspective.html Jensen/Nvidia case loaded.");
+
+$("#btn-rail-delays").onclick = () =>
+  loadFixture("/api/fixture/delivery-delays", "Fictional delivery-delays example loaded.");
+
+$("#btn-rail-nvidia").onclick = () =>
+  loadFixture("/api/fixture/nvidia", "Synthetic Nvidia–supply teaching fixture loaded.");
+
+$("#btn-rail-both").onclick = () =>
+  loadFixture("/api/fixture/both", "All seeded cases reset (Jensen HTML case active).", {});
+
+$("#btn-collect").onclick = (e) => runTask("expand", e.currentTarget);
+$("#btn-compare").onclick = (e) => runTask("views", e.currentTarget);
+$("#btn-challenge").onclick = (e) => runTask("compose", e.currentTarget);
+
+$$("#reading-tabs [data-reading-tab]").forEach((btn) => {
+  btn.onclick = () => {
+    state.readingTab = btn.dataset.readingTab;
+    if (state.issue) renderReading(state.issue);
+  };
+});
+
+$("#intake-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    const data = await api("/api/issue", {
+      method: "POST",
+      body: JSON.stringify({
+        title: fd.get("title"),
+        brief: fd.get("brief"),
+        seedNotes: fd.get("seedNotes"),
+      }),
+    });
+    e.target.reset();
+    await refreshWorkspace();
+    state.issue = data.issue;
+    renderIssue();
+    toast("Issue created.");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+$("#add-node-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    const data = await api(`/api/issue/${state.issue.id}/node`, {
+      method: "POST",
+      body: JSON.stringify({
+        kind: fd.get("kind"),
+        type: fd.get("type"),
+        label: fd.get("label"),
+        date: fd.get("date") || undefined,
+      }),
+    });
+    state.issue = data.issue;
+    e.target.reset();
+    fillMetaSelects();
+    renderIssue();
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+$("#add-rel-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    const data = await api(`/api/issue/${state.issue.id}/relation`, {
+      method: "POST",
+      body: JSON.stringify({
+        type: fd.get("type"),
+        from: fd.get("from"),
+        to: fd.get("to"),
+        grade: fd.get("grade"),
+        evidence: fd.get("evidence"),
+      }),
+    });
+    state.issue = data.issue;
+    if (data.validation?.errors?.length) {
+      toast(data.validation.errors.join(" "));
+    }
+    renderIssue();
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+$("#btn-freeze").onclick = async () => {
+  try {
+    const data = await api(`/api/issue/${state.issue.id}/freeze`, {
+      method: "POST",
+      body: JSON.stringify({ frozen: !state.issue.graph_frozen }),
+    });
+    state.issue = data.issue;
+    renderIssue();
+  } catch (e) {
+    toast(e.message);
+  }
+};
+
+async function runTask(task, btn) {
+  btn.disabled = true;
+  try {
+    const data = await api(`/api/issue/${state.issue.id}/intelligence/${task}`, {
+      method: "POST",
+      body: "{}",
+    });
+    state.issue = data.issue;
+    setLlmPill(data.mode);
+    $("#mode-strip").innerHTML = `<strong>${escapeHtml(data.label)}</strong> — ${escapeHtml(
+      data.syntheticNote || "Server-side intelligence complete."
+    )}`;
+    renderIssue();
+    toast(`${task} complete (${data.mode}).`);
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$("#btn-views").onclick = (e) => runTask("views", e.currentTarget);
+$("#btn-expand").onclick = (e) => runTask("expand", e.currentTarget);
+$("#btn-compose").onclick = (e) => runTask("compose", e.currentTarget);
+
+$("#btn-make-pkg").onclick = async () => {
+  try {
+    const data = await api(`/api/issue/${state.issue.id}/review/package`, {
+      method: "POST",
+      body: JSON.stringify({ reviewerHint: "C S Pan" }),
+    });
+    state.issue = data.issue;
+    renderIssue();
+    toast(`Review package ${data.package.id} ready.`);
+  } catch (e) {
+    toast(e.message);
+  }
+};
+
+$("#gate-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const pkgId = fd.get("pkgId");
+  if (!pkgId) {
+    toast("Build a review package first.");
+    return;
+  }
+  const findings = [];
+  if (fd.get("findingType")) {
+    findings.push({
+      finding_type: fd.get("findingType"),
+      description: fd.get("findingNote") || "",
+      severity: "MATERIAL",
+      resolution_required: true,
+    });
+  }
+  try {
+    const data = await api(`/api/issue/${state.issue.id}/review/${pkgId}/decide`, {
+      method: "POST",
+      body: JSON.stringify({
+        intent: fd.get("intent"),
+        findings,
+      }),
+    });
+    state.issue = data.issue;
+    renderIssue();
+    const box = $("#gate-result");
+    box.className =
+      "gate-result " + (data.decision.approval_eligible ? "ok" : "bad");
+    box.textContent = JSON.stringify(data.decision, null, 2);
+    toast(`ReviewGate: ${data.decision.review_outcome}`);
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+boot().catch((err) => {
+  toast("Boot failed: " + err.message);
+  console.error(err);
+});
